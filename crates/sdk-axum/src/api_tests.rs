@@ -196,12 +196,15 @@ fn sdk(ctx: MockTxContext, repo: MockRepo, handler: MockHandler) -> DataPlaneSdk
 mod start {
     use axum::{
         body::Body,
-        http::{Request, header::CONTENT_TYPE},
+        http::{Request, StatusCode, header::CONTENT_TYPE},
     };
-    use dataplane_sdk::core::model::{
-        data_address::DataAddress,
-        data_flow::DataFlowState,
-        messages::{DataFlowStartMessage, DataFlowStatusMessage},
+    use dataplane_sdk::core::{
+        error::HandlerError,
+        model::{
+            data_address::DataAddress,
+            data_flow::DataFlowState,
+            messages::{DataFlowStartMessage, DataFlowStatusMessage},
+        },
     };
     use http_body_util::BodyExt;
     use rstest::rstest;
@@ -270,6 +273,57 @@ mod start {
         let body: DataFlowStatusMessage = serde_json::from_slice(&body).unwrap();
 
         assert!(body.data_address.is_none());
+    }
+
+    /// A handler rejecting the request as invalid is reported as a client error.
+    #[rstest]
+    #[case(single_ctx())]
+    #[case(multi_participant_ctx())]
+    #[tokio::test]
+    async fn start_flow_invalid_request_test(#[case] test_ctx: TestCtx) {
+        let (mut ctx, repo, mut handler) = context();
+
+        ctx.expect_begin().returning(|| Ok(MockTx::new()));
+
+        handler.expect_can_handle().returning(|_| Ok(true));
+        handler.expect_on_start().returning(|_, _| {
+            Err(HandlerError::InvalidRequest(
+                "data address not allowed for consumer pull".to_string(),
+            ))
+        });
+
+        let app = test_ctx.app(sdk(ctx, repo, handler));
+
+        let msg = DataFlowStartMessage::builder()
+            .dataset_id("dataset_id")
+            .participant_id("counter_party_id")
+            .data_flow_id("process_id")
+            .agreement_id("agreement_id")
+            .profile("transfer_type")
+            .dataspace_context("dataspace_context")
+            .message_id("message_id")
+            .counter_party_id("counter_party_id")
+            .build();
+
+        let payload = serde_json::to_vec(&msg).unwrap();
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .header(CONTENT_TYPE, "application/json")
+                    .uri(test_ctx.base_url + "/dataflows/start")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "data address not allowed for consumer pull");
     }
 }
 
@@ -728,7 +782,7 @@ mod flow_status {
 mod resume {
     use axum::{
         body::Body,
-        http::{Request, header::CONTENT_TYPE},
+        http::{Request, StatusCode, header::CONTENT_TYPE},
     };
     use dataplane_sdk::core::model::{
         data_flow::{DataFlow, DataFlowState, DataFlowType},
@@ -802,5 +856,57 @@ mod resume {
         let body: DataFlowStatusMessage = serde_json::from_slice(&body).unwrap();
 
         assert!(matches!(body.state, DataFlowState::Started));
+    }
+
+    /// Resuming a flow in a state that cannot be resumed is a client error.
+    #[rstest]
+    #[case(single_ctx())]
+    #[case(multi_participant_ctx())]
+    #[tokio::test]
+    async fn resume_terminated_flow_test(#[case] test_ctx: TestCtx) {
+        let (mut ctx, mut repo, handler) = context();
+
+        ctx.expect_begin().returning(|| Ok(MockTx::new()));
+
+        repo.expect_fetch_by_id().returning(|_, _, _| {
+            Ok(Some(
+                DataFlow::builder()
+                    .id("example-flow-id")
+                    .state(DataFlowState::Terminated)
+                    .counter_party_id("counter_party_id")
+                    .participant_context_id("example-participant")
+                    .dataset_id("dataset_id")
+                    .agreement_id("agreement_id")
+                    .dataspace_context("dataspace_context")
+                    .participant_id("participant_id")
+                    .control_plane_id("control_plane_id")
+                    .profile("transfer_type")
+                    .kind(DataFlowType::Provider)
+                    .build(),
+            ))
+        });
+        repo.expect_update().times(0);
+
+        let app = test_ctx.app(sdk(ctx, repo, handler));
+
+        let msg = DataFlowResumeMessage::builder().build();
+        let payload = serde_json::to_vec(&msg).unwrap();
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .header(CONTENT_TYPE, "application/json")
+                    .uri(format!(
+                        "{}/dataflows/{}/resume",
+                        test_ctx.base_url, "example-flow-id"
+                    ))
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }

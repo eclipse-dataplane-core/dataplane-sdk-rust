@@ -15,7 +15,10 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use dataplane_sdk::{core::error::DbError, error::SdkError};
+use dataplane_sdk::{
+    core::error::{DbError, HandlerError},
+    error::SdkError,
+};
 use serde_json::json;
 use tracing::error;
 
@@ -41,6 +44,12 @@ impl IntoResponse for SignalingError {
             }
             SignalingError::Sdk(SdkError::Repo(DbError::AlreadyExists(err))) => {
                 (StatusCode::CONFLICT, err.to_string())
+            }
+            SignalingError::Sdk(SdkError::Transition(err)) => {
+                (StatusCode::BAD_REQUEST, err.to_string())
+            }
+            SignalingError::Sdk(SdkError::Handler(HandlerError::InvalidRequest(err))) => {
+                (StatusCode::BAD_REQUEST, err)
             }
             SignalingError::Sdk(e) => {
                 error!("SDK error: {:#}", e);
