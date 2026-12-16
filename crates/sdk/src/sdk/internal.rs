@@ -179,6 +179,9 @@ where
             .await?
             .ok_or_else(|| DbError::NotFound(flow_id.to_string()))?;
 
+        // Validate before the handler runs: its side effects are not covered by the transaction.
+        flow.ensure_can_receive_started()?;
+
         flow.data_address = msg.data_address;
 
         self.handler.on_started(&mut tx, &flow).await?;
@@ -241,17 +244,21 @@ where
             .await?
             .ok_or_else(|| DbError::NotFound(flow_id.to_string()))?;
 
+        // Validate before the handler runs: its side effects are not covered by the transaction.
+        flow.ensure_can_resume()?;
+
         flow.data_address = msg.data_address;
 
         let response = self.handler.on_resume(&mut tx, &flow).await?;
 
+        // Resume is synchronous: the handler must answer STARTED.
         match response.state {
-            DataFlowState::Starting => flow.transition_to_starting()?,
             DataFlowState::Started => flow.transition_to_started()?,
             _ => {
-                return Err(SdkError::Handler(HandlerError::NotSupported(
-                    "Handler can only transition to Starting or Started state".to_string(),
-                )));
+                return Err(SdkError::Handler(HandlerError::NotSupported(format!(
+                    "Handler can only transition to Started state on resume: current state {:?}",
+                    response.state
+                ))));
             }
         }
 

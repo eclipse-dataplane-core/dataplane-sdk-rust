@@ -19,6 +19,10 @@ pub enum HandlerError {
     Generic(Box<dyn std::error::Error + Send + Sync>),
     #[error("Not supported: {0}")]
     NotSupported(String),
+    /// The request is invalid, for example it carries data the signaling protocol does not allow
+    /// for this transfer. Reported to the control plane as a client error (HTTP 400).
+    #[error("Invalid request: {0}")]
+    InvalidRequest(String),
 }
 
 #[derive(Debug, thiserror::Error)]

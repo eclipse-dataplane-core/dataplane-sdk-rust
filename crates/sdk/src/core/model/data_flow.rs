@@ -78,6 +78,38 @@ pub enum TransitionError {
 }
 
 impl DataFlow {
+    /// Checks that a resume signal is valid for the flow's current state, without changing it.
+    ///
+    /// A flow can only be resumed while it is SUSPENDED; STARTED is accepted so a retried resume is
+    /// idempotent. The SDK calls this before the handler, so a handler never acts on a flow that
+    /// cannot be resumed.
+    pub fn ensure_can_resume(&self) -> Result<(), TransitionError> {
+        match self.state {
+            DataFlowState::Suspended | DataFlowState::Started => Ok(()),
+            _ => Err(TransitionError::InvalidTransition(format!(
+                "Invalid state for dataflow {}: cannot resume from {:?}",
+                self.id, self.state
+            ))),
+        }
+    }
+
+    /// Checks that a started notification is valid for the flow's current state, without changing
+    /// it.
+    ///
+    /// The notification is sent to a consumer data flow once the provider has started the
+    /// transfer, so the flow must be PREPARED; STARTED is accepted so a repeated notification is
+    /// idempotent. The SDK calls this before the handler, so a handler never acts on a flow that
+    /// cannot be started.
+    pub fn ensure_can_receive_started(&self) -> Result<(), TransitionError> {
+        match self.state {
+            DataFlowState::Prepared | DataFlowState::Started => Ok(()),
+            _ => Err(TransitionError::InvalidTransition(format!(
+                "Invalid state for dataflow {}: cannot receive started notification in {:?}",
+                self.id, self.state
+            ))),
+        }
+    }
+
     pub fn transition_to_preparing(&mut self) -> Result<(), TransitionError> {
         match self.state {
             DataFlowState::Initiating => {

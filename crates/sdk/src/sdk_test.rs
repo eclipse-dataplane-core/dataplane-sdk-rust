@@ -571,9 +571,14 @@ mod started {
 
     use crate::{
         core::{
-            db::tx::MockTransaction, error::DbError,
-            model::messages::DataFlowStartedNotificationMessage,
+            db::tx::MockTransaction,
+            error::DbError,
+            model::{
+                data_flow::{DataFlowState, DataFlowType},
+                messages::DataFlowStartedNotificationMessage,
+            },
         },
+        error::SdkError,
         sdk::DataPlaneSdk,
         sdk_test::{context, flow},
     };
@@ -648,6 +653,95 @@ mod started {
             response,
             Err(crate::error::SdkError::Repo(DbError::NotFound(_)))
         ));
+    }
+
+    /// The handler must not run for a flow that cannot receive a started notification: its side
+    /// effects are not covered by the transaction that is rolled back.
+    #[tokio::test]
+    async fn started_invalid_state_does_not_call_handler() {
+        for state in [
+            DataFlowState::Initiating,
+            DataFlowState::Preparing,
+            DataFlowState::Starting,
+            DataFlowState::Suspended,
+            DataFlowState::Completed,
+            DataFlowState::Terminated,
+        ] {
+            let (mut ctx, mut repo, mut handler) = context();
+
+            ctx.expect_begin()
+                .returning(|| Box::pin(future::ready(Ok(MockTransaction::new()))));
+
+            let fetched_state = state.clone();
+            repo.expect_fetch_by_id().returning(move |_, _, _| {
+                let mut f = flow();
+                f.state = fetched_state.clone();
+                Box::pin(future::ready(Ok(Some(f))))
+            });
+            repo.expect_update().times(0);
+
+            handler.expect_on_started().times(0);
+
+            let sdk =
+                DataPlaneSdk::builder(ctx)
+                    .with_repo(repo)
+                    .with_control_plane_repo(
+                        crate::core::db::control_plane::MockControlPlaneRepo::new(),
+                    )
+                    .with_handler(handler)
+                    .build()
+                    .unwrap();
+
+            let response = sdk
+                .started("participant", "flow_id", started_message())
+                .await;
+
+            assert!(
+                matches!(response, Err(SdkError::Transition(_))),
+                "started from {state:?} must be rejected, got {response:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn started_from_prepared() {
+        let (mut ctx, mut repo, mut handler) = context();
+
+        ctx.expect_begin().returning(|| {
+            let mut tx = MockTransaction::new();
+            tx.expect_commit()
+                .returning(|| Box::pin(future::ready(Ok(()))));
+            Box::pin(future::ready(Ok(tx)))
+        });
+
+        repo.expect_fetch_by_id().returning(|_, _, _| {
+            let mut f = flow();
+            f.kind = DataFlowType::Consumer;
+            f.state = DataFlowState::Prepared;
+            Box::pin(future::ready(Ok(Some(f))))
+        });
+
+        repo.expect_update()
+            .withf(|_, f| f.state == DataFlowState::Started)
+            .returning(|_, _| Box::pin(future::ready(Ok(()))));
+
+        handler
+            .expect_on_started()
+            .times(1)
+            .returning(|_, _| Box::pin(future::ready(Ok(()))));
+
+        let sdk = DataPlaneSdk::builder(ctx)
+            .with_repo(repo)
+            .with_control_plane_repo(crate::core::db::control_plane::MockControlPlaneRepo::new())
+            .with_handler(handler)
+            .build()
+            .unwrap();
+
+        let response = sdk
+            .started("participant", "flow_id", started_message())
+            .await;
+
+        assert!(response.is_ok(), "{response:?}");
     }
 }
 
@@ -731,12 +825,13 @@ mod resume {
     use crate::{
         core::{
             db::tx::MockTransaction,
-            error::DbError,
+            error::{DbError, HandlerError},
             model::{
                 data_flow::DataFlowState,
                 messages::{DataFlowResumeMessage, DataFlowStatusMessage},
             },
         },
+        error::SdkError,
         sdk::DataPlaneSdk,
         sdk_test::{context, flow},
     };
@@ -816,6 +911,133 @@ mod resume {
             response,
             Err(crate::error::SdkError::Repo(DbError::NotFound(_)))
         ));
+    }
+
+    /// The handler must not run for a flow that cannot be resumed: its side effects are not
+    /// covered by the transaction that is rolled back.
+    #[tokio::test]
+    async fn resume_invalid_state_does_not_call_handler() {
+        for state in [
+            DataFlowState::Initiating,
+            DataFlowState::Preparing,
+            DataFlowState::Prepared,
+            DataFlowState::Starting,
+            DataFlowState::Completed,
+            DataFlowState::Terminated,
+        ] {
+            let (mut ctx, mut repo, mut handler) = context();
+
+            ctx.expect_begin()
+                .returning(|| Box::pin(future::ready(Ok(MockTransaction::new()))));
+
+            let fetched_state = state.clone();
+            repo.expect_fetch_by_id().returning(move |_, _, _| {
+                let mut f = flow();
+                f.state = fetched_state.clone();
+                Box::pin(future::ready(Ok(Some(f))))
+            });
+            repo.expect_update().times(0);
+
+            handler.expect_on_resume().times(0);
+
+            let sdk =
+                DataPlaneSdk::builder(ctx)
+                    .with_repo(repo)
+                    .with_control_plane_repo(
+                        crate::core::db::control_plane::MockControlPlaneRepo::new(),
+                    )
+                    .with_handler(handler)
+                    .build()
+                    .unwrap();
+
+            let response = sdk.resume("participant", "flow_id", resume_message()).await;
+
+            assert!(
+                matches!(response, Err(SdkError::Transition(_))),
+                "resume from {state:?} must be rejected, got {response:?}"
+            );
+        }
+    }
+
+    /// A retried resume on a flow that is already STARTED reaches the handler.
+    #[tokio::test]
+    async fn resume_already_started() {
+        let (mut ctx, mut repo, mut handler) = context();
+
+        ctx.expect_begin().returning(|| {
+            let mut tx = MockTransaction::new();
+            tx.expect_commit()
+                .returning(|| Box::pin(future::ready(Ok(()))));
+            Box::pin(future::ready(Ok(tx)))
+        });
+
+        repo.expect_fetch_by_id()
+            .returning(|_, _, _| Box::pin(future::ready(Ok(Some(flow())))));
+
+        repo.expect_update()
+            .returning(|_, _| Box::pin(future::ready(Ok(()))));
+
+        handler.expect_on_resume().times(1).returning(|_, _| {
+            Box::pin(future::ready(Ok(DataFlowStatusMessage::builder()
+                .data_flow_id("flow-id")
+                .state(DataFlowState::Started)
+                .build())))
+        });
+
+        let sdk = DataPlaneSdk::builder(ctx)
+            .with_repo(repo)
+            .with_control_plane_repo(crate::core::db::control_plane::MockControlPlaneRepo::new())
+            .with_handler(handler)
+            .build()
+            .unwrap();
+
+        let response = sdk
+            .resume("participant", "flow_id", resume_message())
+            .await
+            .unwrap();
+
+        assert!(matches!(response.state, DataFlowState::Started));
+    }
+
+    /// Resume is synchronous: a handler answering anything but STARTED is rejected and the flow
+    /// is not updated.
+    #[tokio::test]
+    async fn resume_handler_not_started_is_rejected() {
+        let (mut ctx, mut repo, mut handler) = context();
+
+        ctx.expect_begin()
+            .returning(|| Box::pin(future::ready(Ok(MockTransaction::new()))));
+
+        repo.expect_fetch_by_id().returning(|_, _, _| {
+            let mut f = flow();
+            f.state = DataFlowState::Suspended;
+            Box::pin(future::ready(Ok(Some(f))))
+        });
+        repo.expect_update().times(0);
+
+        handler.expect_on_resume().returning(|_, _| {
+            Box::pin(future::ready(Ok(DataFlowStatusMessage::builder()
+                .data_flow_id("flow-id")
+                .state(DataFlowState::Starting)
+                .build())))
+        });
+
+        let sdk = DataPlaneSdk::builder(ctx)
+            .with_repo(repo)
+            .with_control_plane_repo(crate::core::db::control_plane::MockControlPlaneRepo::new())
+            .with_handler(handler)
+            .build()
+            .unwrap();
+
+        let response = sdk.resume("participant", "flow_id", resume_message()).await;
+
+        assert!(
+            matches!(
+                response,
+                Err(SdkError::Handler(HandlerError::NotSupported(_)))
+            ),
+            "{response:?}"
+        );
     }
 }
 
