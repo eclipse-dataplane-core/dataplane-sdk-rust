@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/eclipse-dataplane-core/dataplane-sdk-rust/compare/dataplane-sdk-axum-v0.1.3...dataplane-sdk-axum-v0.1.4) - 2026-12-17
+
+### Fixed
+
+- validate state before calling the handler on resume and started ([#91](https://github.com/eclipse-dataplane-core/dataplane-sdk-rust/pull/91))
+
 ## [0.1.3](https://github.com/eclipse-dataplane-core/dataplane-sdk-rust/compare/dataplane-sdk-axum-v0.1.2...dataplane-sdk-axum-v0.1.3) - 2026-09-29
 
 ### Added
