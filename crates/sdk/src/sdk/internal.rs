@@ -28,6 +28,7 @@ use crate::{
                 DataFlowStatusResponseMessage,
             },
         },
+        notification::{NotificationContext, NotificationInterceptor},
     },
     error::{SdkError, SdkResult},
 };
@@ -41,6 +42,7 @@ where
     pub(crate) control_plane_repo: Box<dyn ControlPlaneRepo<Transaction = C::Transaction>>,
     pub(crate) handler: Box<dyn DataFlowHandler<Transaction = C::Transaction>>,
     pub(crate) client: reqwest::Client,
+    pub(crate) notification_interceptor: Option<Box<dyn NotificationInterceptor>>,
 }
 
 impl<C> DataPlaneSdkInternal<C>
@@ -392,7 +394,20 @@ where
 
         let url = callback_url(&control_plane.url, &flow.id, operation)?;
 
-        let resp = self.client.post(url).json(&msg).send().await?;
+        let mut request = self.client.post(url).json(&msg);
+        if let Some(interceptor) = &self.notification_interceptor {
+            let notification = NotificationContext {
+                control_plane: &control_plane,
+                flow: &flow,
+                operation,
+            };
+            request = interceptor
+                .intercept(notification, request)
+                .await
+                .map_err(SdkError::NotificationInterceptor)?;
+        }
+
+        let resp = request.send().await?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();

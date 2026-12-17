@@ -1108,11 +1108,14 @@ mod status {
 }
 
 mod notify {
-    use std::future;
+    use std::{
+        future,
+        sync::{Arc, Mutex},
+    };
 
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
-        matchers::{body_string_contains, method, path},
+        matchers::{body_string_contains, header, method, path},
     };
 
     use crate::{
@@ -1126,9 +1129,10 @@ mod notify {
                 control_plane::ControlPlane,
                 data_flow::{DataFlow, DataFlowState},
             },
+            notification::{InterceptorError, NotificationContext, NotificationInterceptor},
         },
         error::SdkError,
-        sdk::DataPlaneSdk,
+        sdk::{DataPlaneSdk, DataPlaneSdkBuilder},
         sdk_test::{context, flow},
     };
 
@@ -1142,13 +1146,25 @@ mod notify {
     /// `fetch_by_id` returns the supplied flow, and the referenced control
     /// plane resolves to `url` (the mock notification server).
     fn with_flow(f: DataFlow, url: &str) -> DataPlaneSdk<MockTransactionalContext> {
+        builder_with_flow(f, url, true).build().unwrap()
+    }
+
+    /// Like [`with_flow`], but returns the builder so more can be configured.
+    /// When `may_persist` is false, the flow must not be updated or committed.
+    fn builder_with_flow(
+        f: DataFlow,
+        url: &str,
+        may_persist: bool,
+    ) -> DataPlaneSdkBuilder<MockTransactionalContext> {
         let (mut ctx, mut repo, handler) = context();
         let mut cp_repo = MockControlPlaneRepo::new();
-
-        ctx.expect_begin().returning(|| {
+        ctx.expect_begin().returning(move || {
             let mut tx = MockTransaction::new();
-            tx.expect_commit()
-                .returning(|| Box::pin(future::ready(Ok(()))));
+            let commit = tx.expect_commit();
+            if !may_persist {
+                commit.never();
+            }
+            commit.returning(|| Box::pin(future::ready(Ok(()))));
             Box::pin(future::ready(Ok(tx)))
         });
 
@@ -1156,8 +1172,11 @@ mod notify {
         repo.expect_fetch_by_id()
             .returning(move |_, _, _| Box::pin(future::ready(Ok(Some(f.clone())))));
 
-        repo.expect_update()
-            .returning(|_, _| Box::pin(future::ready(Ok(()))));
+        let update = repo.expect_update();
+        if !may_persist {
+            update.never();
+        }
+        update.returning(|_, _| Box::pin(future::ready(Ok(()))));
 
         let url = url.to_string();
         cp_repo.expect_fetch_by_id().returning(move |_, _| {
@@ -1172,8 +1191,95 @@ mod notify {
             .with_repo(repo)
             .with_control_plane_repo(cp_repo)
             .with_handler(handler)
+    }
+
+    /// Adds an `Authorization` header derived from the target control plane and
+    /// records what it was called with.
+    #[derive(Default)]
+    struct TokenInterceptor {
+        calls: Arc<Mutex<Vec<(String, String, String)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl NotificationInterceptor for TokenInterceptor {
+        async fn intercept(
+            &self,
+            ctx: NotificationContext<'_>,
+            request: reqwest::RequestBuilder,
+        ) -> Result<reqwest::RequestBuilder, InterceptorError> {
+            self.calls.lock().unwrap().push((
+                ctx.control_plane.id.clone(),
+                ctx.flow.id.clone(),
+                ctx.operation.to_string(),
+            ));
+            Ok(request.bearer_auth(format!("token-for-{}", ctx.control_plane.id)))
+        }
+    }
+
+    struct FailingInterceptor;
+
+    #[async_trait::async_trait]
+    impl NotificationInterceptor for FailingInterceptor {
+        async fn intercept(
+            &self,
+            _ctx: NotificationContext<'_>,
+            _request: reqwest::RequestBuilder,
+        ) -> Result<reqwest::RequestBuilder, InterceptorError> {
+            Err("token broker unavailable".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn notify_applies_interceptor() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/transfers/flow-id/dataflow/started"))
+            .and(header("Authorization", "Bearer token-for-control-plane"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let interceptor = TokenInterceptor::default();
+        let calls = interceptor.calls.clone();
+        let sdk = builder_with_flow(flow_with(DataFlowState::Started), &server.uri(), true)
+            .with_notification_interceptor(interceptor)
             .build()
-            .unwrap()
+            .unwrap();
+
+        let response = sdk.notify_started("participant", "flow-id", None).await;
+
+        assert!(response.is_ok());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![(
+                "control-plane".to_string(),
+                "flow-id".to_string(),
+                "started".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_interceptor_error_aborts_notification() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let sdk = builder_with_flow(flow_with(DataFlowState::Started), &server.uri(), false)
+            .with_notification_interceptor(FailingInterceptor)
+            .build()
+            .unwrap();
+
+        let response = sdk.notify_started("participant", "flow-id", None).await;
+
+        assert!(matches!(
+            response,
+            Err(SdkError::NotificationInterceptor(e)) if e.to_string() == "token broker unavailable"
+        ));
     }
 
     #[tokio::test]
