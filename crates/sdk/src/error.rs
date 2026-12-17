@@ -13,6 +13,7 @@
 use crate::core::{
     error::{DbError, HandlerError},
     model::data_flow::TransitionError,
+    notification::InterceptorError,
 };
 
 pub type SdkResult<T> = Result<T, SdkError>;
@@ -31,4 +32,6 @@ pub enum SdkError {
     NotificationStatus { status: u16, body: String },
     #[error("Invalid control plane callback URL: {0}")]
     InvalidCallbackUrl(String),
+    #[error("Notification interceptor error: {0}")]
+    NotificationInterceptor(InterceptorError),
 }

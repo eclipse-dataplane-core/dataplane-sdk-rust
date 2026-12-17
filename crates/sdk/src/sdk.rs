@@ -14,6 +14,7 @@ use std::{ops::Deref, sync::Arc};
 use crate::core::{
     db::{control_plane::ControlPlaneRepo, data_flow::DataFlowRepo, tx::TransactionalContext},
     handler::DataFlowHandler,
+    notification::NotificationInterceptor,
 };
 
 pub mod internal;
@@ -43,6 +44,7 @@ where
         control_plane_repo: Box<dyn ControlPlaneRepo<Transaction = C::Transaction>>,
         handler: Box<dyn DataFlowHandler<Transaction = C::Transaction>>,
         client: reqwest::Client,
+        notification_interceptor: Option<Box<dyn NotificationInterceptor>>,
     ) -> Self {
         Self(Arc::new(internal::DataPlaneSdkInternal {
             ctx,
@@ -50,6 +52,7 @@ where
             control_plane_repo,
             handler,
             client,
+            notification_interceptor,
         }))
     }
 }
@@ -74,6 +77,7 @@ where
     control_plane_repo: Option<Box<dyn ControlPlaneRepo<Transaction = C::Transaction>>>,
     handler: Option<Box<dyn DataFlowHandler<Transaction = C::Transaction>>>,
     client: Option<reqwest::Client>,
+    notification_interceptor: Option<Box<dyn NotificationInterceptor>>,
 }
 
 impl<C> DataPlaneSdkBuilder<C>
@@ -87,6 +91,7 @@ where
             control_plane_repo: None,
             handler: None,
             client: None,
+            notification_interceptor: None,
         }
     }
 
@@ -121,6 +126,17 @@ where
         self
     }
 
+    /// Sets a hook that can modify every notification request before it is sent to the
+    /// control plane, e.g. to add a token fetched for that control plane. See
+    /// [`NotificationInterceptor`]. Not set by default.
+    pub fn with_notification_interceptor(
+        mut self,
+        interceptor: impl NotificationInterceptor + 'static,
+    ) -> Self {
+        self.notification_interceptor = Some(Box::new(interceptor));
+        self
+    }
+
     pub fn build(self) -> Result<DataPlaneSdk<C>, String> {
         let repo = self.repo.ok_or("DataFlowRepo is not set")?;
 
@@ -138,6 +154,7 @@ where
             control_plane_repo,
             handler,
             client,
+            self.notification_interceptor,
         ))
     }
 }
